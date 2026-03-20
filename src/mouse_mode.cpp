@@ -33,6 +33,7 @@ void MouseMode::handleTouch(uint8_t touchCount, int16_t *tx, int16_t *ty) {
         _totalDist = 0;
         _maxCount = touchCount;
         _inScrollZone = (tx[0] >= SCROLL_ZONE_X);
+        _holdFired = false;
         return;
     }
 
@@ -42,6 +43,16 @@ void MouseMode::handleTouch(uint8_t touchCount, int16_t *tx, int16_t *ty) {
     _lastX = tx[0];
     _lastY = ty[0];
     _totalDist += abs(dx) + abs(dy);
+
+    // Long-press detection: hold in place → right click
+    if (!_holdFired && !_inScrollZone && touchCount == 1
+        && _totalDist < HOLD_DIST
+        && (millis() - _touchStart) >= HOLD_TIME_MS) {
+        _holdFired = true;
+        bleHid.sendMouseClick(0x02);  // right click press
+        delay(50);
+        bleHid.sendMouseRelease();
+    }
 
     if (_inScrollZone) {
         // Scroll mode: deltaY maps to scroll
@@ -63,30 +74,34 @@ void MouseMode::handleRelease(uint8_t lastTouchCount) {
     if (!_touching) return;
     _touching = false;
 
+    // If long-press right-click already fired, skip tap detection
+    if (_holdFired) return;
+
     uint32_t elapsed = millis() - _touchStart;
 
-    // Tap detection: short duration + small movement
+    // Tap detection: short duration + small movement → left click
     if (elapsed < TAP_TIME_MS && _totalDist < TAP_DIST) {
-        if (_maxCount >= 2) {
-            // 2-finger tap = right click
-            bleHid.sendMouseClick(0x02);
-            delay(50);
-            bleHid.sendMouseRelease();
-        } else {
-            // 1-finger tap = left click
-            bleHid.sendMouseClick(0x01);
-            delay(50);
-            bleHid.sendMouseRelease();
-        }
+        bleHid.sendMouseClick(0x01);
+        delay(50);
+        bleHid.sendMouseRelease();
     }
 }
 
-void MouseMode::draw(TFT_eSprite &spr, bool bleConnected) {
+void MouseMode::draw(TFT_eSprite &spr, bool bleConnected, uint8_t batteryPercent) {
     // Status bar
     spr.setTextDatum(TL_DATUM);
     spr.setTextColor(TFT_WHITE, TFT_BLACK);
     spr.drawString(bleConnected ? "BLE: Connected" : "BLE: Disconnected", 4, 2, 2);
     spr.setTextDatum(TR_DATUM);
+    // Battery icon
+    {
+        int16_t bx = 252, by = 4;
+        spr.drawRect(bx, by, 14, 7, TFT_DARKGREY);
+        spr.fillRect(bx + 14, by + 2, 2, 3, TFT_DARKGREY);
+        int fillW = constrain((int)(10.0f * batteryPercent / 100.0f), 0, 10);
+        uint16_t batColor = (batteryPercent <= 20) ? TFT_RED : (batteryPercent <= 50) ? TFT_YELLOW : TFT_GREEN;
+        if (fillW > 0) spr.fillRect(bx + 2, by + 2, fillW, 3, batColor);
+    }
     spr.drawString("MOUSE", 316, 2, 2);
 
     // Divider
@@ -107,11 +122,27 @@ void MouseMode::draw(TFT_eSprite &spr, bool bleConnected) {
     // Help text
     spr.setTextDatum(MC_DATUM);
     spr.setTextColor(TFT_DARKGREY);
-    spr.drawString("Tap=Click | 2F=RClick", 140, 94, 2);
+    spr.drawString("Tap=Click | Hold=RClick", 140, 94, 2);
 
     // Touch indicator
     if (_touching) {
-        spr.drawCircle(_lastX, _lastY, 8, TFT_CYAN);
         spr.drawCircle(_lastX, _lastY, 3, TFT_CYAN);
+
+        // Long-press progress ring (Windows-tablet style)
+        if (!_holdFired && !_inScrollZone && _totalDist < HOLD_DIST) {
+            uint32_t elapsed = millis() - _touchStart;
+            if (elapsed > 80) {
+                float progress = constrain((float)elapsed / HOLD_TIME_MS, 0.0f, 1.0f);
+                int endAngle = (int)(360.0f * progress);
+                int cx = _lastX, cy = _lastY;
+                int r = 18;
+                for (int a = 0; a < endAngle; a += 3) {
+                    float rad = (a - 90) * DEG_TO_RAD;  // start from top
+                    int px = cx + (int)(r * cosf(rad));
+                    int py = cy + (int)(r * sinf(rad));
+                    spr.fillCircle(px, py, 1, TFT_WHITE);
+                }
+            }
+        }
     }
 }

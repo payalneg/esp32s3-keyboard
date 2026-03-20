@@ -190,3 +190,19 @@ inline void drawCyrBitmap(TFT_eSprite &spr, int16_t x, int16_t y,
         }
     }
 }
+
+// Draw a Cyrillic bitmap scaled up (each pixel becomes scale x scale block).
+// Used for iPhone-style popup key preview.
+inline void drawCyrBitmapScaled(TFT_eSprite &spr, int16_t x, int16_t y,
+                                uint8_t idx, uint16_t color, uint8_t scale) {
+    if (idx >= CYR_COUNT || scale == 0) return;
+    const uint16_t *bmp = cyrBitmaps[idx];
+    for (int row = 0; row < CYRBMP_H; row++) {
+        uint16_t bits = bmp[row];
+        for (int col = 0; col < CYRBMP_W; col++) {
+            if (bits & (0x8000 >> col)) {
+                spr.fillRect(x + col * scale, y + row * scale, scale, scale, color);
+            }
+        }
+    }
+}

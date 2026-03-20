@@ -21,6 +21,8 @@
 #include <NimBLEDevice.h>
 #include "keyboard_ui.h"
 #include "mouse_mode.h"
+#include "esp_sleep.h"
+#include "driver/gpio.h"
 
 // ---- State ----
 enum AppMode { MODE_KEYBOARD, MODE_MOUSE };
@@ -46,6 +48,51 @@ static uint32_t kbdTouchTime = 0;
 // Render timing
 static uint32_t lastRender = 0;
 #define RENDER_INTERVAL_MS 33  // ~30fps
+
+// Sleep mode
+static uint32_t lastActivityTime = 0;
+#define SLEEP_TIMEOUT_MS 60000  // 1 minute of inactivity
+
+// Battery
+static uint8_t batteryPercent = 100;
+static uint32_t lastBatteryRead = 0;
+#define BATTERY_READ_INTERVAL_MS 10000  // read every 10s
+
+// ---- Activity tracking & power ----
+void resetActivity() {
+    lastActivityTime = millis();
+}
+
+uint8_t readBatteryPercent() {
+    uint32_t sum = 0;
+    for (int i = 0; i < 16; i++) {
+        sum += analogReadMilliVolts(PIN_BAT_VOLT);
+    }
+    uint32_t batMv = (sum / 16) * 2;  // voltage divider 1:2
+    if (batMv > 4200) batMv = 4200;
+    if (batMv < 3200) batMv = 3200;
+    return (uint8_t)((batMv - 3200) * 100 / 1000);
+}
+
+void enterSleep() {
+    Serial.println("Entering sleep...");
+    // Turn off backlight
+    digitalWrite(PIN_LCD_BL, LOW);
+
+    // Configure GPIO wakeup (light sleep, wake on LOW = button press or touch)
+    gpio_wakeup_enable(GPIO_NUM_0, GPIO_INTR_LOW_LEVEL);
+    gpio_wakeup_enable(GPIO_NUM_14, GPIO_INTR_LOW_LEVEL);
+    gpio_wakeup_enable((gpio_num_t)BOARD_TOUCH_IRQ, GPIO_INTR_LOW_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+
+    // Enter light sleep — execution pauses here
+    esp_light_sleep_start();
+
+    // Woke up! Restore backlight
+    digitalWrite(PIN_LCD_BL, HIGH);
+    resetActivity();
+    Serial.println("Woke up from sleep");
+}
 
 // ---- BLE layout change callback ----
 void onLayoutChange(const char* lang) {
@@ -125,12 +172,22 @@ void setup() {
     kbdUI.init();
     mouseMode.init();
 
+    // Battery ADC
+    analogSetPinAttenuation(PIN_BAT_VOLT, ADC_11db);
+    batteryPercent = readBatteryPercent();
+    lastActivityTime = millis();
+
     Serial.println("Setup complete");
 }
 
 // ---- Button handling ----
 void handleButtons() {
     uint32_t now = millis();
+
+    // Reset activity on any button press
+    if (digitalRead(PIN_BUTTON_1) == LOW || digitalRead(PIN_BUTTON_2) == LOW) {
+        resetActivity();
+    }
 
     // Button 1: switch mode
     if (digitalRead(PIN_BUTTON_1) == LOW && now - btn1LastPress > BTN_DEBOUNCE_MS) {
@@ -155,51 +212,55 @@ void handleButtons() {
     }
 }
 
-// ---- Keyboard touch handling ----
+// ---- Keyboard touch handling (iPhone-style: action on release) ----
+static int16_t lastTouchX = 0, lastTouchY = 0;
+
 void handleKeyboardTouch(uint8_t touched) {
     static bool modifierSticky = false;
 
-    if (touched > 0 && !kbdTouching) {
-        // New touch
-        kbdTouching = true;
-        kbdTouchTime = millis();
+    if (touched > 0) {
+        if (!kbdTouching) {
+            kbdTouching = true;
+            kbdTouchTime = millis();
+        }
+        // Track finger movement — update visual highlight + popup
+        lastTouchX = tx[0];
+        lastTouchY = ty[0];
+        kbdUI.trackTouch(tx[0], ty[0]);
+    }
+
+    if (touched == 0 && kbdTouching) {
+        // Finger lifted — NOW execute the key action
+        kbdTouching = false;
 
         uint8_t modifier = 0;
         uint16_t consumerCode = 0;
-        int keycode = kbdUI.handleTouch(tx[0], ty[0], modifier, consumerCode);
+        int keycode = kbdUI.handleTouch(lastTouchX, lastTouchY, modifier, consumerCode);
 
         if (keycode == -2) {
-            // Consumer key
             bleHid.sendConsumerKey(consumerCode);
+            bleHid.sendConsumerRelease();
             modifierSticky = false;
         } else if (keycode == -4) {
-            // Instant modifier combo (e.g. Alt+Shift for language switch)
             bleHid.sendKey(modifier, 0);
             bleHid.sendKeyRelease();
             modifierSticky = false;
         } else if (keycode == -3) {
-            // Modifier-only (toggle on/off)
             bleHid.sendKey(modifier, 0);
             modifierSticky = (modifier != 0);
         } else if (keycode > 0) {
-            // Regular key
             bleHid.sendKey(modifier, (uint8_t)keycode);
+            bleHid.sendKeyRelease();
             modifierSticky = false;
         }
-        // keycode == -1: layout switch, no HID send
-        // keycode == 0: no key hit
-    }
-
-    if (touched == 0 && kbdTouching) {
-        // Release
-        kbdTouching = false;
-        kbdUI.pressedKeyIdx = -1;
 
         if (!modifierSticky) {
-            // Release any held keys
             bleHid.sendKeyRelease();
             bleHid.sendConsumerRelease();
         }
+
+        kbdUI.clearPopup();
+        kbdUI.pressedKeyIdx = -1;
     }
 }
 
@@ -221,6 +282,7 @@ void loop() {
 
     // Read touch
     uint8_t touched = touch.getPoint(tx, ty, touch.getSupportTouchPoint());
+    if (touched > 0) resetActivity();
 
     // Process touch based on mode
     if (currentMode == MODE_KEYBOARD) {
@@ -229,18 +291,30 @@ void loop() {
         handleMouseTouch(touched);
     }
 
+    // Check sleep timeout
+    if (millis() - lastActivityTime >= SLEEP_TIMEOUT_MS) {
+        enterSleep();
+    }
+
     // Render at ~30fps
     uint32_t now = millis();
     if (now - lastRender >= RENDER_INTERVAL_MS) {
         lastRender = now;
 
+        // Update battery periodically
+        if (now - lastBatteryRead >= BATTERY_READ_INTERVAL_MS) {
+            lastBatteryRead = now;
+            batteryPercent = readBatteryPercent();
+            bleHid.setBatteryLevel(batteryPercent);
+        }
+
         spr.fillSprite(TFT_BLACK);
 
         bool connected = bleHid.isConnected();
         if (currentMode == MODE_KEYBOARD) {
-            kbdUI.draw(spr, connected);
+            kbdUI.draw(spr, connected, batteryPercent);
         } else {
-            mouseMode.draw(spr, connected);
+            mouseMode.draw(spr, connected, batteryPercent);
         }
 
         spr.pushSprite(0, 0);

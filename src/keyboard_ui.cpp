@@ -292,7 +292,7 @@ static const NumKeyDef numKeysRow2[] = {
     { NUM_R0X(5), ROW2_Y, NUM_KW, KH, HID_KEY_MINUS,  KF_SHIFTED, "_" },
     { NUM_R0X(6), ROW2_Y, NUM_KW, KH, HID_KEY_EQUAL,  KF_SHIFTED, "+" },
     { NUM_R0X(7), ROW2_Y, NUM_KW, KH, HID_KEY_EQUAL,  0,          "=" },
-    { NUM_R0X(8), ROW2_Y, 44,     KH, HID_KEY_BACKSP, KF_BKSP,    "<x" },
+    { NUM_R0X(8), ROW2_Y, 44,     KH, HID_KEY_BACKSP, KF_BKSP,    "<-" },
 };
 static const NumKeyDef numKeysRow3[] = {
     { 3,   ROW3_Y, 33,  KH, MOD_LCTRL,     KF_MOD_TOGGLE, "Ctl" },
@@ -423,7 +423,7 @@ bool KeyboardUI::isModActive(uint8_t modBit) const {
     return false;
 }
 
-void KeyboardUI::drawStatusBar(TFT_eSprite &spr, bool bleConnected) {
+void KeyboardUI::drawStatusBar(TFT_eSprite &spr, bool bleConnected, uint8_t batteryPercent) {
     // BLE status
     spr.setTextDatum(TL_DATUM);
     spr.setTextColor(bleConnected ? TFT_GREEN : TFT_RED, TFT_BLACK);
@@ -467,13 +467,210 @@ void KeyboardUI::drawStatusBar(TFT_eSprite &spr, bool bleConnected) {
     spr.setTextColor(TFT_WHITE, TFT_BLACK);
     spr.drawString(layoutName, 316, 3, 2);
 
+    // Battery icon
+    {
+        int16_t bx = 252, by = 6;
+        spr.drawRect(bx, by, 14, 7, TFT_DARKGREY);
+        spr.fillRect(bx + 14, by + 2, 2, 3, TFT_DARKGREY);
+        int fillW = constrain((int)(10.0f * batteryPercent / 100.0f), 0, 10);
+        uint16_t batColor = (batteryPercent <= 20) ? TFT_RED : (batteryPercent <= 50) ? TFT_YELLOW : TFT_GREEN;
+        if (fillW > 0) spr.fillRect(bx + 2, by + 2, fillW, 3, batColor);
+    }
+
     spr.drawFastHLine(0, 20, 320, TFT_DARKGREY);
+}
+
+// ---- iPhone-style touch tracking (visual only, no HID action) ----
+
+static bool hitRect(int16_t tx, int16_t ty, int16_t x, int16_t y, int16_t w, int16_t h) {
+    return tx >= x && tx < x + w && ty >= y && ty < y + h;
+}
+
+void KeyboardUI::trackTouch(int16_t tx, int16_t ty) {
+    _popup.active = false;
+    _popup.label[0] = '\0';
+    _popup.cyrIdx = 255;
+
+    // Shortcut bar — no popup
+    if (ty < 20) {
+        if (hitRect(tx, ty, SBAR_CAD_X, SBAR_BTN_Y, SBAR_CAD_W, SBAR_BTN_H)) {
+            pressedKeyIdx = 400;
+        } else if (hitRect(tx, ty, SBAR_ASH_X, SBAR_BTN_Y, SBAR_ASH_W, SBAR_BTN_H)) {
+            pressedKeyIdx = 401;
+        } else {
+            pressedKeyIdx = -1;
+        }
+        return;
+    }
+
+    // MEDIA — keys are big, no popup needed
+    if (_layout == LAYOUT_MEDIA) {
+        for (int i = 0; i < MEDIA_KEY_COUNT; i++) {
+            const MediaKeyDef &mk = mediaKeys[i];
+            if (hitRect(tx, ty, mk.x, mk.y, mk.w, mk.h)) {
+                pressedKeyIdx = 100 + i;
+                return;
+            }
+        }
+        pressedKeyIdx = -1;
+        return;
+    }
+
+    // FN — keys are big, no popup needed
+    if (_layout == LAYOUT_FN) {
+        auto check = [&](const NumKeyDef* keys, int count, int off) -> bool {
+            for (int i = 0; i < count; i++) {
+                if (hitRect(tx, ty, keys[i].x, keys[i].y, keys[i].w, keys[i].h)) {
+                    pressedKeyIdx = 500 + off + i;
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (check(fnKeysRow0, FN_ROW_COUNT, 0))  return;
+        if (check(fnKeysRow1, FN_ROW_COUNT, 6))  return;
+        if (check(fnKeysRow2, FN_ROW_COUNT, 12)) return;
+        if (check(fnKeysRow3, FN_ROW_COUNT, 18)) return;
+        pressedKeyIdx = -1;
+        return;
+    }
+
+    // NUM
+    if (_layout == LAYOUT_NUM) {
+        auto check = [&](const NumKeyDef* keys, int count, int off) -> bool {
+            for (int i = 0; i < count; i++) {
+                const NumKeyDef &k = keys[i];
+                if (hitRect(tx, ty, k.x, k.y, k.w, k.h)) {
+                    pressedKeyIdx = 200 + off + i;
+                    if (!(k.flags & (KF_BKSP | KF_ENTER | KF_SPACE | KF_ABC | KF_MOD_TOGGLE))) {
+                        _popup.active = true;
+                        _popup.x = k.x; _popup.y = k.y;
+                        _popup.w = k.w; _popup.h = k.h;
+                        strncpy(_popup.label, k.label, 7);
+                        _popup.label[7] = '\0';
+                    }
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (check(numKeysRow0, NUM_ROW0_COUNT, 0))  return;
+        if (check(numKeysRow1, NUM_ROW1_COUNT, 10)) return;
+        if (check(numKeysRow2, NUM_ROW2_COUNT, 19)) return;
+        if (check(numKeysRow3, NUM_ROW3_COUNT, 28)) return;
+        pressedKeyIdx = -1;
+        return;
+    }
+
+    // RU
+    if (_layout == LAYOUT_RU) {
+        auto check = [&](const RuKeyDef* keys, int count, int off) -> bool {
+            for (int i = 0; i < count; i++) {
+                const RuKeyDef &k = keys[i];
+                if (hitRect(tx, ty, k.x, k.y, k.w, k.h)) {
+                    pressedKeyIdx = 300 + off + i;
+                    if (!(k.flags & (KF_SHIFT | KF_BKSP | KF_ENTER | KF_SPACE | KF_NUMROW | KF_MOD_TOGGLE))
+                        && k.cyrIdx != 255) {
+                        _popup.active = true;
+                        _popup.x = k.x; _popup.y = k.y;
+                        _popup.w = k.w; _popup.h = k.h;
+                        _popup.cyrIdx = k.cyrIdx;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (check(ruKeysRow0, RU_ROW0_COUNT, 0))  return;
+        if (check(ruKeysRow1, RU_ROW1_COUNT, 11)) return;
+        if (check(ruKeysRow2, RU_ROW2_COUNT, 22)) return;
+        if (check(ruKeysRow3, RU_ROW3_COUNT, 33)) return;
+        pressedKeyIdx = -1;
+        return;
+    }
+
+    // EN
+    auto check = [&](const KeyDef* keys, int count, int off) -> bool {
+        for (int i = 0; i < count; i++) {
+            const KeyDef &k = keys[i];
+            if (hitRect(tx, ty, k.x, k.y, k.w, k.h)) {
+                pressedKeyIdx = off + i;
+                if (!(k.flags & (KF_SHIFT | KF_BKSP | KF_ENTER | KF_SPACE | KF_NUMROW | KF_MOD_TOGGLE))
+                    && k.enLabel) {
+                    _popup.active = true;
+                    _popup.x = k.x; _popup.y = k.y;
+                    _popup.w = k.w; _popup.h = k.h;
+                    _popup.label[0] = k.enLabel;
+                    _popup.label[1] = '\0';
+                }
+                return true;
+            }
+        }
+        return false;
+    };
+    if (check(enKeysRow0, 10, 0))  return;
+    if (check(enKeysRow1, 9, 10))  return;
+    if (check(enKeysRow2, 9, 19))  return;
+    if (check(enKeysRow3, 6, 28))  return;
+    pressedKeyIdx = -1;
+}
+
+void KeyboardUI::clearPopup() {
+    _popup.active = false;
+}
+
+// ---- Popup drawing (iPhone-style enlarged key preview) ----
+
+void KeyboardUI::drawPopup(TFT_eSprite &spr) {
+    if (!_popup.active) return;
+
+    bool isCyr = (_popup.cyrIdx != 255);
+    const int16_t POP_W = isCyr ? 56 : 50;
+    const int16_t POP_H = isCyr ? 78 : 52;
+
+    // Show popup to the side of the key (right if left-half, left if right-half)
+    int16_t keyCx = _popup.x + _popup.w / 2;
+    int16_t px, py;
+
+    if (keyCx < 160) {
+        px = _popup.x + _popup.w + 20;  // right of the key, further away
+    } else {
+        px = _popup.x - POP_W - 20;     // left of the key, further away
+    }
+    // Clamp to screen
+    if (px < 2) px = 2;
+    if (px + POP_W > 318) px = 318 - POP_W;
+
+    // Vertically centered on the key
+    py = _popup.y + _popup.h / 2 - POP_H / 2;
+    if (py < 1) py = 1;
+    if (py + POP_H > 169) py = 169 - POP_H;
+
+    // Popup body
+    spr.fillRoundRect(px, py, POP_W, POP_H, 5, TFT_WHITE);
+    spr.drawRoundRect(px, py, POP_W, POP_H, 5, 0x6B6D);
+
+    // Label
+    int16_t cx = px + POP_W / 2;
+    int16_t cy = py + POP_H / 2;
+
+    if (isCyr) {
+        int16_t bx = cx - (CYRBMP_W * 3) / 2;
+        int16_t by = cy - (CYRBMP_H * 3) / 2;
+        drawCyrBitmapScaled(spr, bx, by, _popup.cyrIdx, TFT_BLACK, 3);
+    } else if (_popup.label[0]) {
+        spr.setTextDatum(MC_DATUM);
+        spr.setTextColor(TFT_BLACK);
+        spr.setTextSize(2);
+        spr.drawString(_popup.label, cx, cy, 4);
+        spr.setTextSize(1);
+    }
 }
 
 // ---- Main draw ----
 
-void KeyboardUI::draw(TFT_eSprite &spr, bool bleConnected) {
-    drawStatusBar(spr, bleConnected);
+void KeyboardUI::draw(TFT_eSprite &spr, bool bleConnected, uint8_t batteryPercent) {
+    drawStatusBar(spr, bleConnected, batteryPercent);
 
     uint16_t keyBg  = 0x4208; // medium grey
     uint16_t specBg = 0x2945; // darker grey for specials
@@ -486,11 +683,9 @@ void KeyboardUI::draw(TFT_eSprite &spr, bool bleConnected) {
             drawKey(spr, mk.x, mk.y, mk.w, mk.h, mk.label,
                     pressed, specBg, TFT_WHITE);
         }
-        return;
     }
-
     // ---- FN ----
-    if (_layout == LAYOUT_FN) {
+    else if (_layout == LAYOUT_FN) {
         auto drawFnRow = [&](const NumKeyDef* keys, int count, int rowOffset) {
             for (int i = 0; i < count; i++) {
                 const NumKeyDef &k = keys[i];
@@ -503,11 +698,9 @@ void KeyboardUI::draw(TFT_eSprite &spr, bool bleConnected) {
         drawFnRow(fnKeysRow1, FN_ROW_COUNT, 6);
         drawFnRow(fnKeysRow2, FN_ROW_COUNT, 12);
         drawFnRow(fnKeysRow3, FN_ROW_COUNT, 18);
-        return;
     }
-
     // ---- NUM ----
-    if (_layout == LAYOUT_NUM) {
+    else if (_layout == LAYOUT_NUM) {
         auto drawNumRow = [&](const NumKeyDef* keys, int count, int rowOffset) {
             for (int i = 0; i < count; i++) {
                 const NumKeyDef &k = keys[i];
@@ -524,11 +717,9 @@ void KeyboardUI::draw(TFT_eSprite &spr, bool bleConnected) {
         drawNumRow(numKeysRow1, NUM_ROW1_COUNT, 10);
         drawNumRow(numKeysRow2, NUM_ROW2_COUNT, 19);
         drawNumRow(numKeysRow3, NUM_ROW3_COUNT, 28);
-        return;
     }
-
     // ---- RU ----
-    if (_layout == LAYOUT_RU) {
+    else if (_layout == LAYOUT_RU) {
         auto drawRuRow = [&](const RuKeyDef* keys, int count, int rowOffset) {
             for (int i = 0; i < count; i++) {
                 const RuKeyDef &k = keys[i];
@@ -542,9 +733,9 @@ void KeyboardUI::draw(TFT_eSprite &spr, bool bleConnected) {
                     drawKey(spr, k.x, k.y, k.w, k.h, modLabel(k.hidKeycode),
                             pressed, active ? TFT_BLUE : specBg, TFT_WHITE);
                 } else if (k.flags & KF_BKSP) {
-                    drawKey(spr, k.x, k.y, k.w, k.h, "<x", pressed, specBg, TFT_WHITE);
+                    drawKey(spr, k.x, k.y, k.w, k.h, "<-", pressed, specBg, TFT_WHITE);
                 } else if (k.flags & KF_ENTER) {
-                    drawKey(spr, k.x, k.y, k.w, k.h, "OK", pressed, TFT_BLUE, TFT_WHITE);
+                    drawKey(spr, k.x, k.y, k.w, k.h, "Ent", pressed, TFT_BLUE, TFT_WHITE);
                 } else if (k.flags & KF_NUMROW) {
                     drawKey(spr, k.x, k.y, k.w, k.h, "123", pressed, specBg, TFT_WHITE);
                 } else if (k.flags & KF_SPACE) {
@@ -563,42 +754,45 @@ void KeyboardUI::draw(TFT_eSprite &spr, bool bleConnected) {
         drawRuRow(ruKeysRow1, RU_ROW1_COUNT, 11);
         drawRuRow(ruKeysRow2, RU_ROW2_COUNT, 22);
         drawRuRow(ruKeysRow3, RU_ROW3_COUNT, 33);
-        return;
+    }
+    // ---- EN ----
+    else {
+        auto drawEnRow = [&](const KeyDef* keys, int count, int rowOffset) {
+            for (int i = 0; i < count; i++) {
+                const KeyDef &k = keys[i];
+                bool pressed = (pressedKeyIdx == (rowOffset + i));
+                uint16_t bg = (k.flags) ? specBg : keyBg;
+                char label[2] = {0, 0};
+
+                if (k.flags & KF_SHIFT) {
+                    drawKey(spr, k.x, k.y, k.w, k.h,
+                            _shift ? "SH*" : "SH", pressed, _shift ? TFT_BLUE : specBg, TFT_WHITE);
+                } else if (k.flags & KF_MOD_TOGGLE) {
+                    bool active = isModActive(k.hidKeycode);
+                    drawKey(spr, k.x, k.y, k.w, k.h, modLabel(k.hidKeycode),
+                            pressed, active ? TFT_BLUE : specBg, TFT_WHITE);
+                } else if (k.flags & KF_BKSP) {
+                    drawKey(spr, k.x, k.y, k.w, k.h, "<-н", pressed, specBg, TFT_WHITE);
+                } else if (k.flags & KF_ENTER) {
+                    drawKey(spr, k.x, k.y, k.w, k.h, "Ent", pressed, TFT_BLUE, TFT_WHITE);
+                } else if (k.flags & KF_NUMROW) {
+                    drawKey(spr, k.x, k.y, k.w, k.h, "123", pressed, specBg, TFT_WHITE);
+                } else if (k.flags & KF_SPACE) {
+                    drawKey(spr, k.x, k.y, k.w, k.h, "   ", pressed, keyBg, TFT_WHITE);
+                } else {
+                    label[0] = k.enLabel;
+                    drawKey(spr, k.x, k.y, k.w, k.h, label, pressed, keyBg, TFT_WHITE);
+                }
+            }
+        };
+        drawEnRow(enKeysRow0, 10, 0);
+        drawEnRow(enKeysRow1, 9,  10);
+        drawEnRow(enKeysRow2, 9,  19);
+        drawEnRow(enKeysRow3, 6,  28);
     }
 
-    // ---- EN ----
-    auto drawEnRow = [&](const KeyDef* keys, int count, int rowOffset) {
-        for (int i = 0; i < count; i++) {
-            const KeyDef &k = keys[i];
-            bool pressed = (pressedKeyIdx == (rowOffset + i));
-            uint16_t bg = (k.flags) ? specBg : keyBg;
-            char label[2] = {0, 0};
-
-            if (k.flags & KF_SHIFT) {
-                drawKey(spr, k.x, k.y, k.w, k.h,
-                        _shift ? "SH*" : "SH", pressed, _shift ? TFT_BLUE : specBg, TFT_WHITE);
-            } else if (k.flags & KF_MOD_TOGGLE) {
-                bool active = isModActive(k.hidKeycode);
-                drawKey(spr, k.x, k.y, k.w, k.h, modLabel(k.hidKeycode),
-                        pressed, active ? TFT_BLUE : specBg, TFT_WHITE);
-            } else if (k.flags & KF_BKSP) {
-                drawKey(spr, k.x, k.y, k.w, k.h, "<x", pressed, specBg, TFT_WHITE);
-            } else if (k.flags & KF_ENTER) {
-                drawKey(spr, k.x, k.y, k.w, k.h, "Ent", pressed, TFT_BLUE, TFT_WHITE);
-            } else if (k.flags & KF_NUMROW) {
-                drawKey(spr, k.x, k.y, k.w, k.h, "123", pressed, specBg, TFT_WHITE);
-            } else if (k.flags & KF_SPACE) {
-                drawKey(spr, k.x, k.y, k.w, k.h, "   ", pressed, keyBg, TFT_WHITE);
-            } else {
-                label[0] = k.enLabel;
-                drawKey(spr, k.x, k.y, k.w, k.h, label, pressed, keyBg, TFT_WHITE);
-            }
-        }
-    };
-    drawEnRow(enKeysRow0, 10, 0);
-    drawEnRow(enKeysRow1, 9,  10);
-    drawEnRow(enKeysRow2, 9,  19);
-    drawEnRow(enKeysRow3, 6,  28);
+    // Popup overlay (drawn last, on top of everything)
+    drawPopup(spr);
 }
 
 // ---- Hit-test ----

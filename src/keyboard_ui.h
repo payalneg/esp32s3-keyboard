@@ -26,9 +26,13 @@ struct MediaKeyDef {
 class KeyboardUI {
 public:
     void init();
-    void draw(TFT_eSprite &spr, bool bleConnected);
+    void draw(TFT_eSprite &spr, bool bleConnected, uint8_t batteryPercent = 100);
     // Returns HID keycode of pressed key, 0 if none. Sets modifier/consumerCode as needed.
     int  handleTouch(int16_t tx, int16_t ty, uint8_t &modifier, uint16_t &consumerCode);
+    // Track finger position for visual feedback only (no HID action)
+    void trackTouch(int16_t tx, int16_t ty);
+    // Clear popup state after release
+    void clearPopup();
     void setLayout(KeyboardLayout layout);
     KeyboardLayout getLayout() const { return _layout; }
     void cycleLayout();
@@ -45,10 +49,19 @@ private:
     bool _alt = false;
     bool _win = false;
 
+    // Popup state for iPhone-style key preview
+    struct {
+        bool active = false;
+        int16_t x, y, w, h;    // original key bounds
+        char label[8] = {0};   // ASCII label
+        uint8_t cyrIdx = 255;  // Cyrillic bitmap index (255 = use label)
+    } _popup;
+
     void drawKey(TFT_eSprite &spr, int16_t x, int16_t y, int16_t w, int16_t h,
                  const char* label, bool pressed, uint16_t bg, uint16_t fg);
     void drawCyrLabel(TFT_eSprite &spr, int16_t cx, int16_t cy, uint8_t idx, uint16_t color);
-    void drawStatusBar(TFT_eSprite &spr, bool bleConnected);
+    void drawPopup(TFT_eSprite &spr);
+    void drawStatusBar(TFT_eSprite &spr, bool bleConnected, uint8_t batteryPercent);
     bool isModActive(uint8_t modBit) const;
 };
 

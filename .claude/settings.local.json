@@ -10,7 +10,8 @@
       "WebFetch(domain:social.msdn.microsoft.com)",
       "WebFetch(domain:discuss.python.org)",
       "Bash(python:*)",
-      "Bash(git init:*)"
+      "Bash(git init:*)",
+      "Bash(pip install:*)"
     ]
   }
 }
