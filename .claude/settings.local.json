@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cd:*)",
+      "Bash(tail:*)",
+      "WebSearch",
+      "WebFetch(domain:bleak.readthedocs.io)",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:woteq.com)",
+      "WebFetch(domain:social.msdn.microsoft.com)",
+      "WebFetch(domain:discuss.python.org)",
+      "Bash(python:*)",
+      "Bash(git init:*)"
+    ]
+  }
+}
