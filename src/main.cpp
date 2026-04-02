@@ -23,6 +23,7 @@
 #include "mouse_mode.h"
 #include "esp_sleep.h"
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 
 // ---- State ----
 enum AppMode { MODE_KEYBOARD, MODE_MOUSE };
@@ -75,23 +76,65 @@ uint8_t readBatteryPercent() {
 }
 
 void enterSleep() {
-    Serial.println("Entering sleep...");
+    Serial.println("Entering deep sleep...");
+
+    // Put touch controller into sleep mode
+    touch.sleep();
+
     // Turn off backlight
     digitalWrite(PIN_LCD_BL, LOW);
 
-    // Configure GPIO wakeup (light sleep, wake on LOW = button press or touch)
-    gpio_wakeup_enable(GPIO_NUM_0, GPIO_INTR_LOW_LEVEL);
-    gpio_wakeup_enable(GPIO_NUM_14, GPIO_INTR_LOW_LEVEL);
-    gpio_wakeup_enable((gpio_num_t)BOARD_TOUCH_IRQ, GPIO_INTR_LOW_LEVEL);
-    esp_sleep_enable_gpio_wakeup();
+    // Put LCD controller into sleep mode (command 0x10 = SLPIN)
+    tft.writecommand(0x10);
+    delay(120);
 
-    // Enter light sleep — execution pauses here
-    esp_light_sleep_start();
+    // Stop BLE radio (false = keep bonds)
+    NimBLEDevice::deinit(false);
 
-    // Woke up! Restore backlight
-    digitalWrite(PIN_LCD_BL, HIGH);
-    resetActivity();
-    Serial.println("Woke up from sleep");
+    // Close I2C bus (frees pull-up current on SDA/SCL)
+    Wire.end();
+
+    // Float all TFT and touch pins to prevent current leakage into unpowered LCD
+    const uint8_t floatPins[] = {
+        PIN_LCD_RES, PIN_LCD_CS, PIN_LCD_DC, PIN_LCD_WR, PIN_LCD_RD,
+        PIN_LCD_D0, PIN_LCD_D1, PIN_LCD_D2, PIN_LCD_D3,
+        PIN_LCD_D4, PIN_LCD_D5, PIN_LCD_D6, PIN_LCD_D7,
+        BOARD_TOUCH_RST, BOARD_TOUCH_IRQ, BOARD_I2C_SCL, BOARD_I2C_SDA
+    };
+    for (uint8_t pin : floatPins) {
+        pinMode(pin, INPUT);
+    }
+
+    // Release ADC pin to prevent ADC driver from keeping power domain active
+    pinMode(PIN_BAT_VOLT, INPUT);
+
+    // Turn off peripheral power supply (biggest current saver)
+    digitalWrite(PIN_POWER_ON, LOW);
+
+    // Properly configure RTC GPIO for wakeup buttons (rtc_gpio_init required before pullup)
+    rtc_gpio_init(GPIO_NUM_0);
+    rtc_gpio_set_direction(GPIO_NUM_0, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pulldown_dis(GPIO_NUM_0);
+    rtc_gpio_pullup_en(GPIO_NUM_0);
+
+    rtc_gpio_init(GPIO_NUM_14);
+    rtc_gpio_set_direction(GPIO_NUM_14, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pulldown_dis(GPIO_NUM_14);
+    rtc_gpio_pullup_en(GPIO_NUM_14);
+
+    // Wake on any button press (active LOW)
+    esp_sleep_enable_ext1_wakeup(
+        (1ULL << GPIO_NUM_0) | (1ULL << GPIO_NUM_14),
+        ESP_EXT1_WAKEUP_ANY_LOW
+    );
+
+    // Power down unused RTC domains and crystal oscillator
+    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_SLOW_MEM, ESP_PD_OPTION_OFF);
+    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_FAST_MEM, ESP_PD_OPTION_OFF);
+    esp_sleep_pd_config(ESP_PD_DOMAIN_XTAL,         ESP_PD_OPTION_OFF);
+
+    // Enter deep sleep — device will restart from setup() on wake
+    esp_deep_sleep_start();
 }
 
 // ---- BLE layout change callback ----
