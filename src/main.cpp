@@ -88,6 +88,9 @@ void enterSleep() {
     tft.writecommand(0x10);
     delay(120);
 
+    // Save last connected peer address for fast reconnect on wake
+    bleHid.savePeerAddress();
+
     // Stop BLE radio (false = keep bonds)
     NimBLEDevice::deinit(false);
 
@@ -129,7 +132,7 @@ void enterSleep() {
     );
 
     // Power down unused RTC domains and crystal oscillator
-    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_SLOW_MEM, ESP_PD_OPTION_OFF);
+    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_SLOW_MEM, ESP_PD_OPTION_ON);
     esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_FAST_MEM, ESP_PD_OPTION_OFF);
     esp_sleep_pd_config(ESP_PD_DOMAIN_XTAL,         ESP_PD_OPTION_OFF);
 
@@ -202,6 +205,7 @@ void setup() {
         NimBLEDevice::init("ESP32 Keyboard");
         NimBLEDevice::deleteAllBonds();
         NimBLEDevice::deinit(true);
+        bleHid.clearSavedPeer();
         tft.drawString("Done! Restarting...", 160, 120, 2);
         delay(1500);
         ESP.restart();
@@ -241,10 +245,13 @@ void handleButtons() {
         Serial.printf("Mode: %s\n", currentMode == MODE_KEYBOARD ? "Keyboard" : "Mouse");
     }
 
-    // Button 2: cycle layout (only in keyboard mode)
+    // Button 2: cycle layout (switch to keyboard mode if in mouse mode)
     if (digitalRead(PIN_BUTTON_2) == LOW && now - btn2LastPress > BTN_DEBOUNCE_MS) {
         btn2LastPress = now;
-        if (currentMode == MODE_KEYBOARD) {
+        if (currentMode == MODE_MOUSE) {
+            currentMode = MODE_KEYBOARD;
+            Serial.println("Mode: Keyboard (via layout button)");
+        } else {
             kbdUI.cycleLayout();
             // // Уведомить ПК о смене раскладки
             // KeyboardLayout lay = kbdUI.getLayout();

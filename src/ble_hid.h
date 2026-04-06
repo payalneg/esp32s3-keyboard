@@ -6,6 +6,9 @@ class BleHid {
 public:
     void begin();
     bool isConnected();
+    void startFastAdvertising();
+    void savePeerAddress();
+    void clearSavedPeer();
     void sendKey(uint8_t modifier, uint8_t keycode);
     void sendKeyRelease();
     void sendMouseMove(int8_t x, int8_t y);

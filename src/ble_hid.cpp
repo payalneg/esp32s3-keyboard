@@ -1,6 +1,12 @@
 #include "ble_hid.h"
+#include "esp_sleep.h"
 
 BleHid bleHid;
+
+// RTC memory survives deep sleep (requires RTC_SLOW_MEM powered on)
+static RTC_DATA_ATTR uint8_t  rtc_peer_addr[6] = {0};
+static RTC_DATA_ATTR uint8_t  rtc_peer_type = 0;
+static RTC_DATA_ATTR bool     rtc_peer_valid = false;
 
 // ---- HID Report Descriptor: Keyboard (ID1) + Mouse (ID2) + Consumer (ID3) ----
 static const uint8_t hidReportDescriptor[] = {
@@ -98,14 +104,20 @@ static const uint8_t hidReportDescriptor[] = {
 
 // ---- Server Callbacks ----
 class ServerCB : public NimBLEServerCallbacks {
-    void onConnect(NimBLEServer* srv) override {
+    void onConnect(NimBLEServer* srv, ble_gap_conn_desc* desc) override {
         bleHid._connected = true;
+        // Save peer identity address to RTC-persistent vars
+        memcpy(rtc_peer_addr, desc->peer_id_addr.val, 6);
+        rtc_peer_type = desc->peer_id_addr.type;
+        rtc_peer_valid = true;
+        // Request faster connection params: 7.5-15ms interval, 0 latency, 2s timeout
+        srv->updateConnParams(desc->conn_handle, 6, 12, 0, 200);
         Serial.println("BLE connected");
     }
-    void onDisconnect(NimBLEServer* srv) override {
+    void onDisconnect(NimBLEServer* srv, ble_gap_conn_desc* desc) override {
         bleHid._connected = false;
         Serial.println("BLE disconnected, restarting advertising");
-        NimBLEDevice::startAdvertising();
+        bleHid.startFastAdvertising();
     }
 };
 
@@ -169,7 +181,9 @@ void BleHid::begin() {
     adv->setAppearance(0x03C1); // HID Keyboard
     adv->addServiceUUID(_hid->hidService()->getUUID());
     adv->setScanResponse(true);
-    adv->start();
+    adv->setMinPreferred(0x06);  // preferred conn interval 7.5ms
+    adv->setMaxPreferred(0x0C);  // 15ms
+    startFastAdvertising();
 
     Serial.println("BLE HID started, advertising...");
 }
@@ -262,4 +276,63 @@ void BleHid::notifyLayout(const char* layout) {
         _layoutChar->notify();
         Serial.printf("BLE layout notify: %s\n", layout);
     }
+}
+
+// ---- Fast reconnection after deep sleep ----
+
+static void onDirectedAdvComplete(NimBLEAdvertising* pAdv) {
+    // Directed advertising timed out — peer not available, fall back to undirected
+    Serial.println("Directed adv timeout, fallback to undirected");
+    pAdv->setAdvertisementType(BLE_GAP_CONN_MODE_UND);
+    pAdv->setMinInterval(0x20);  // 20ms
+    pAdv->setMaxInterval(0x30);  // 30ms
+    pAdv->start(0);
+}
+
+void BleHid::startFastAdvertising() {
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    NimBLEAddress dirAddr;
+    bool haveTarget = false;
+
+    // Priority 1: RTC-saved peer (from before sleep)
+    if (rtc_peer_valid) {
+        dirAddr = NimBLEAddress(rtc_peer_addr, rtc_peer_type);
+        haveTarget = true;
+        Serial.printf("Directed adv to RTC peer: %s\n", dirAddr.toString().c_str());
+    }
+    // Priority 2: any bonded peer from NVS
+    else if (NimBLEDevice::getNumBonds() > 0) {
+        dirAddr = NimBLEDevice::getBondedAddress(0);
+        haveTarget = true;
+        Serial.printf("Directed adv to bonded peer: %s\n", dirAddr.toString().c_str());
+    }
+
+    if (haveTarget) {
+        adv->setAdvertisementType(BLE_GAP_CONN_MODE_DIR);
+        adv->setMinInterval(0x20);  // 20ms
+        adv->setMaxInterval(0x30);  // 30ms
+        adv->start(1, onDirectedAdvComplete, &dirAddr);  // 1s directed, then fallback
+    } else {
+        adv->setAdvertisementType(BLE_GAP_CONN_MODE_UND);
+        adv->setMinInterval(0x20);
+        adv->setMaxInterval(0x30);
+        adv->start(0);
+    }
+}
+
+void BleHid::savePeerAddress() {
+    NimBLEServer* srv = NimBLEDevice::getServer();
+    if (srv && srv->getConnectedCount() > 0) {
+        NimBLEConnInfo info = srv->getPeerInfo(0);
+        NimBLEAddress addr = info.getIdAddress();
+        memcpy(rtc_peer_addr, addr.getNative(), 6);
+        rtc_peer_type = addr.getType();
+        rtc_peer_valid = true;
+        Serial.printf("Saved peer for fast reconnect: %s\n", addr.toString().c_str());
+    }
+}
+
+void BleHid::clearSavedPeer() {
+    rtc_peer_valid = false;
+    memset(rtc_peer_addr, 0, 6);
 }
